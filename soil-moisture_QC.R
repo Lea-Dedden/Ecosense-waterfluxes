@@ -28,378 +28,328 @@ library(signal)
 # 1) CONFIGURATION: site-specific
 # ---------------------------------------------------------------------
 cfg <- list(
-  tz            = "CET",  # timezone for date conversion (e.g., for daily precip)
-  deriv_p       = 2,     # SG polynomial degree
-  deriv_n       = 3,     # SG window (n = p+1 -> pure derivative, no smoothing)
-  c01_max       = 0.5,  # SM below this (%)
-  c03_sat       = 60,   # SM above saturation point (%)
-  d01_temp_max  = 1,     # negative soil temperature 
-  d04_rise15    = 1,   # 15-min rise threshold
-  d04_precip_win= 96,    # 24h precip window (15-min steps)
-  d04_sm_win    = 100,   # SM sd window
-  d04_precip_max= 0.1,   # max precip in window for "no rain"
-  d06_var_win   = 25,    # 25h variance window (center)
-  d06_peak_win  = 4,     # peak detection window
-  d07_mean_win  = 100,   # eq8 rolling mean window
-  d09_12h       = 48,    # 12h in 15-min steps
-  d09_24h       = 96,
-  d09_48h       = 192
+  # Savitzky-Golay derivatives (as flagit: window 3, polynomial 2)
+  deriv_p        = 2,
+  deriv_n        = 3,
+
+  # point tests
+  c01_max        = 0.5,   # C01: SM below this (% vol)            [flagit: 0]
+  c03_sat        = 60,    # C03: SM above this (% vol)            [flagit C02: 60]
+  d01_temp_max   = 1,     # D01: soil temperature below this (°C) [flagit: 0]
+  d01_temp_valid = c(-40, 60), # D01: only temperatures in this range are used;
+                               # NA or values outside (error codes) -> no D01
+
+  # D04: SM rise without precipitation
+  d04_rise15     = 1,     # rise over one step > this (% vol)     [flagit: rise over 1 h > 0]
+  d04_rise_h     = 24,    # rise compared with value this many hours earlier
+  d04_sm_win_h   = 25,    # window for 2 x sd of SM (h)
+  d04_precip_max = 0.1,   # rain (that day + previous day, mm) below this = "no rain" [flagit: 0.2]
+  rain_day_offset_h = 0,  # hours after 00:00 UTC at which a DWD precipitation day starts
+
+  # D06: spikes
+  d06_eq4_lo     = 0.96,  # SM(t)/SM(t-1) below this ...          [15-min; flagit: 0.85]
+  d06_eq4_hi     = 1.04,  # ... or above this                     [15-min; flagit: 1.15]
+  d06_eq5_lo     = 0.5,   # |d2(t-1)/d2(t+1)| within ...          [flagit: 0.8]
+  d06_eq5_hi     = 1.5,   # ...                                   [flagit: 1.2]
+  d06_var_win_h  = 25,    # relative variance window (h, centered)
+
+  # D07: breaks
+  d07_rel_change = 0.1,   # |change| / SM above this
+  d07_abs_change = 1,     # |change| above this (% vol)
+  d07_mean_win_h = 25,    # window for mean of 1st derivative (h, centered)
+  d07_eq8_abs    = FALSE, # FALSE = signed mean as in flagit; TRUE = mean of |d1| (stricter)
+  d07_eq9b_min   = 10,    # |d2(t) / d2(t+1)| above this          [flagit: d2(t)/d2(t+2)]
+
+  # D09.1 / D09.2: plateaus of identical values (custom, not the ISMN D09)
+  d09_1_min_h    = 12,
+  d09_2_min_h    = 48
 )
 
 
-# =====================================================================
-# TIMESTAMP-GRID HELPERS
-#
-# Every window / lag / lead / run in the QC is built on the timestamp
-# grid: an operation only "sees" rows whose timestamps are contiguous
-# on the regular logger grid. Across a gap -> NA, so no QC test can
-# fire on values that are not truly separated by the nominal interval.
-# =====================================================================
+# =============================================================================
+# 2) TIME-GRID HELPERS (gap-aware)
+# =============================================================================
 
-# modal spacing of the timestamp grid, in seconds
+# most common time step in SECONDS
+# (numeric first: diff() on POSIXct would return minutes for a 15-min grid)
 ts_step <- function(times) {
-  d <- as.numeric(diff(sort(unique(times))))
+  d <- diff(as.numeric(sort(unique(times))))
   d <- d[d > 0]
   if (!length(d)) return(NA_real_)
   tab <- table(d)
   as.numeric(names(tab)[which.max(tab)])
 }
 
-# drop-in replacement for rollapply/rollapplyr:
-# FUN only runs when the rows zoo selected are step-contiguous in time
-roll_ts <- function(values, times, width, FUN, align = "right",
-                    fill = NA, partial = FALSE, ...) {
-  stopifnot(length(values) == length(times))
-  step <- ts_step(times)
-  if (is.na(step)) return(rep(fill, length(values)))
+# window length in steps for a duration in hours (odd = can be centered)
+win_steps <- function(hours, step, odd = FALSE) {
+  w <- max(1L, as.integer(round(hours * 3600 / step)))
+  if (odd && w %% 2 == 0) w <- w + 1L
+  w
+}
 
-  wrapped <- function(m, ...) {
-    if (all(diff(m[, 2]) == step)) FUN(m[, 1], ...) else fill
-  }
+# value k steps earlier / later; NA unless exactly that timestamp exists
+lag_ts <- function(values, times, k, step = ts_step(times)) {
+  values[match(as.numeric(times) - k * step, as.numeric(times))]
+}
+lead_ts <- function(values, times, k, step = ts_step(times)) {
+  values[match(as.numeric(times) + k * step, as.numeric(times))]
+}
 
-  zoo::rollapply(
-    cbind(values, as.numeric(times)),
-    width = width, FUN = wrapped, align = align,
-    fill = fill, partial = partial, by.column = FALSE, ...
+# fast, gap-aware rolling statistics
+# The series is placed on a complete regular grid (missing timestamps -> NA).
+# data.table::frollsum returns NA for any window that contains an NA, so a
+# window only gets a value if it is unbroken AND complete -- the same rule as
+# before, but computed in C instead of one R call per timestamp.
+make_grid <- function(times, step) {
+  t  <- as.numeric(times)
+  on <- (t %% step) == 0                            # off-grid timestamps -> no value
+  if (!any(on)) on <- ((t - min(t)) %% step) == 0   # grid not aligned to the clock
+  t0 <- min(t[on])
+  gi <- as.integer(round((t[on] - t0) / step)) + 1L
+  list(on = on, gi = gi, G = max(gi), n = length(t))
+}
+to_grid   <- function(x, g) { v <- rep(NA_real_, g$G); v[g$gi] <- x[g$on]; v }
+from_grid <- function(v, g) { out <- rep(NA_real_, g$n); out[g$on] <- v[g$gi]; out }
+
+fsum <- function(v, w, align) data.table::frollsum(v, w, align = align, algo = "exact")
+
+# rolling mean
+g_mean <- function(v, w, align = "right") fsum(v, w, align) / w
+
+# rolling sample standard deviation
+g_sd <- function(v, w, align = "right") {
+  s1 <- fsum(v, w, align); s2 <- fsum(v^2, w, align)
+  sqrt(pmax((s2 - s1^2 / w) / (w - 1), 0))
+}
+
+# centered window WITHOUT its middle value: list(var = ..., mean = ...)
+g_var_mean_excl <- function(v, w) {
+  s1 <- fsum(v, w, "center") - v
+  s2 <- fsum(v^2, w, "center") - v^2
+  n  <- w - 1
+  list(var = pmax((s2 - s1^2 / n) / (n - 1), 0), mean = s1 / n)
+}
+
+# peak shape (as flagit), vectorized: 0 = none, 1 = 1-step peak, 2 = 2-step flat top
+# uses x(t-1), x(t), x(t+1), x(t+2) on the grid (NA across gaps -> 0)
+g_peak <- function(v) {
+  G  <- length(v)
+  xm <- c(NA, v[-G]); x1 <- c(v[-1], NA); x2 <- c(v[-(1:2)], NA, NA)
+  p1 <- (xm < v & v > x1) | (xm > v & v < x1)
+  p2 <- (xm < v & v == x1 & x1 > x2) | (xm > v & v == x1 & x1 < x2)
+  out <- ifelse(p1 %in% TRUE, 1, ifelse(p2 %in% TRUE, 2, 0))
+  out[is.na(v)] <- 0
+  out
+}
+
+# coverage overview per sensor: time step, regularity, unbroken segments
+segment_summary <- function(df) {
+  step <- ts_step(df$TIMESTAMP)
+  t    <- as.numeric(df$TIMESTAMP[!is.na(df$SoilMoisture)])
+  if (length(t) < 2 || is.na(step)) return(data.frame(step_min = NA))
+  t_all <- as.numeric(df$TIMESTAMP)
+  len_h <- as.numeric(table(cumsum(c(TRUE, diff(t) != step)))) * step / 3600
+  data.frame(
+    step_min    = step / 60,
+    pct_regular = round(100 * mean(diff(t_all) == step), 1),  # intervals == step
+    n_off_grid  = sum(t_all %% step != 0),                    # e.g. 10:14:59
+    segments    = length(len_h),
+    longest_h   = round(max(len_h), 1),
+    n_ge_12h    = sum(len_h >= 12),
+    n_ge_24h    = sum(len_h >= 24),
+    n_ge_48h    = sum(len_h >= 48),
+    pct_data_in_ge_25h = round(100 * sum(len_h[len_h >= 25]) / sum(len_h), 1)
   )
 }
 
-# timestamp-aware lag/lead: NA unless the exact target timestamp
-# (t -/+ k*step) exists on the grid
-lag_ts <- function(values, times, k) {
-  step <- ts_step(times)
-  idx  <- match(times - k * step, times)
-  out  <- values[idx]
-  out[is.na(idx)] <- NA_real_
-  out
-}
-lead_ts <- function(values, times, k) {
-  step <- ts_step(times)
-  idx  <- match(times + k * step, times)
-  out  <- values[idx]
-  out[is.na(idx)] <- NA_real_
-  out
-}
-
 # ---------------------------------------------------------------------
-# 5) HELPERS
+# 3) HELPERS
 # ---------------------------------------------------------------------
-# anchored pattern for a tag (avoids partial matches like "D1" in "D10")
-tag_pattern <- function(tag) paste0("(^|,)", tag, "(,|$)")
+tag_pattern <- function(tag) paste0("(^|,)", gsub(".", "\\.", tag, fixed = TRUE), "(,|$)")
 
-# flag appender:  add_flag(df, <logical vector>, "TAG")
+# add `tag` to qflag where condition is TRUE (NA counts as FALSE)
 add_flag <- function(df, condition, tag) {
-  if (is.null(df)) return(df)
   if (!"qflag" %in% names(df)) df$qflag <- NA_character_
-
-  idx <- which(condition)                      # treats NA as FALSE
-  if (length(idx) == 0) return(df)
-
-  existing <- df$qflag[idx]
-  has_tag  <- !is.na(existing) &
-              grepl(paste0("(^|,)", tag, "(,|$)"), existing)
-  new_idx  <- idx[!has_tag]
-
-  df$qflag[new_idx] <- ifelse(
-    is.na(df$qflag[new_idx]),
-    tag,
-    paste(df$qflag[new_idx], tag, sep = ",")
-  )
+  idx <- which(condition)
+  if (!length(idx)) return(df)
+  idx <- idx[is.na(df$qflag[idx]) | !grepl(tag_pattern(tag), df$qflag[idx])]
+  df$qflag[idx] <- ifelse(is.na(df$qflag[idx]), tag, paste(df$qflag[idx], tag, sep = ","))
   df
 }
 
-# 1 & 2 derivatives of soil moisture (Savitzky-Golay filter following Dorigo et al. 2013)
-add_savgol_deriv <- function(df, col = "SoilMoisture", m = 1,
-                             p = cfg$deriv_p, n = cfg$deriv_n) {
-  if (is.null(df) || !col %in% names(df) ||
-      !"TIMESTAMP" %in% names(df)) return(df)
-
+# Savitzky-Golay derivative m of SoilMoisture, computed per unbroken segment
+add_savgol_deriv <- function(df, m, step, p = cfg$deriv_p, n = cfg$deriv_n) {
   out_col <- paste0("savgol", m)
   df[[out_col]] <- NA_real_
-
-  valid_idx <- which(!is.na(df[[col]]))
-  if (length(valid_idx) < n) return(df)
-
-  step <- ts_step(df$TIMESTAMP)
-  if (is.na(step)) {
-    # no resolvable grid (< 2 distinct timestamps): fall back to
-    # row-contiguity, matching the old behavior
-    brk <- c(TRUE, diff(valid_idx) > 1L)
-  } else {
-    brk <- c(TRUE, diff(as.numeric(df$TIMESTAMP[valid_idx])) != step)
-  }
-  runs <- split(valid_idx, cumsum(brk))
-
+  valid <- which(!is.na(df$SoilMoisture))
+  if (length(valid) < n) return(df)
+  runs <- split(valid, cumsum(c(TRUE, diff(as.numeric(df$TIMESTAMP[valid])) != step)))
   for (r in runs) {
-    if (length(r) >= n) {
-      df[[out_col]][r] <- signal::sgolayfilt(df[[col]][r], p = p, n = n, m = m)
-    }
+    if (length(r) >= n)
+      df[[out_col]][r] <- signal::sgolayfilt(df$SoilMoisture[r], p = p, n = n, m = m)
   }
   df
-}
-
-# variance / mean over 25h window excluding current value
-rolling_var_excl <- function(x) {
-  if (length(x) <= 1) return(NA_real_)
-  var(x[-(length(x) %/% 2 + 1)])
-}
-rolling_mean_excl <- function(x) {
-  if (length(x) <= 1) return(NA_real_)
-  mean(x[-(length(x) %/% 2 + 1)])
-}
-
-# peak detector: 0 = none, 1 = 1-step peak, 2 = 2-step (flat-top) peak
-peak_D06 <- function(x) {
-  if (anyNA(x)) return(0L)
-  if (length(x) == 3) {
-    if ((x[1] > x[2] & x[2] < x[3]) |
-        (x[1] < x[2] & x[2] > x[3])) return(1L)
-  } else if (length(x) > 3) {
-    if ((x[1] > x[2] & x[2] == x[3] & x[3] < x[4]) |
-        (x[1] < x[2] & x[2] == x[3] & x[3] > x[4])) return(2L)
-  }
-  0L
 }
 
 count_flag <- function(list_of_df, tag) {
-  sum(vapply(list_of_df, function(df) {
-    if (is.null(df) || !"qflag" %in% names(df)) return(0L)
-    sum(grepl(tag_pattern(tag), df$qflag), na.rm = TRUE)
-  }, integer(1)))
+  sum(vapply(list_of_df, function(df) sum(grepl(tag_pattern(tag), df$qflag)), integer(1)))
 }
 
-# ---------------------------------------------------------------------
-# 6) QC FUNCTIONS
-# ---------------------------------------------------------------------
-qc_plot <- function(df, rain = NULL) {
-  if (is.null(df) || nrow(df) == 0) return(df)
+# =============================================================================
+# 4) QC
+# =============================================================================
+qc_sensor <- function(df, rain = NULL) {
+  if (is.null(df) || !nrow(df)) return(NULL)
+  if (!"SoilMoisture" %in% names(df) || all(is.na(df$SoilMoisture))) {
+    message("  sensor ", df$ID[1], ": no SoilMoisture data -> skipped")
+    return(NULL)
+  }
+  df$qflag <- NA_character_
+  TS   <- df$TIMESTAMP
+  SM   <- df$SoilMoisture
+  step <- ts_step(TS)
+  if (is.na(step)) { df$qflag <- "G"; return(df) }
 
-  if (!"qflag" %in% names(df)) df$qflag <- NA_character_
-  ts <- df$TIMESTAMP   # shorthand; assumes sorted+deduped (guaranteed upstream)
+  w_d04_sd   <- win_steps(cfg$d04_sm_win_h,   step)
+  w_d04_rise <- win_steps(cfg$d04_rise_h,     step)
+  w_d06_var  <- win_steps(cfg$d06_var_win_h,  step, odd = TRUE)
+  w_d07_mean <- win_steps(cfg$d07_mean_win_h, step, odd = TRUE)
+  w_d09_1    <- win_steps(cfg$d09_1_min_h,    step)
+  w_d09_2    <- win_steps(cfg$d09_2_min_h,    step)
 
-  # derivatives (gap-aware runs)
-  df <- add_savgol_deriv(df, m = 1)
-  df <- add_savgol_deriv(df, m = 2)
+  g <- make_grid(TS, step)          # regular grid for fast rolling windows
+  SMg <- to_grid(SM, g)
 
-  # C01 / C03 / D01 (point tests, no windows)
-  df <- add_flag(df, df$SoilMoisture < cfg$c01_max, "C01")
-  df <- add_flag(df, df$SoilMoisture > cfg$c03_sat, "C03")
+  # derivatives (per unbroken segment)
+  df <- add_savgol_deriv(df, m = 1, step = step)
+  df <- add_savgol_deriv(df, m = 2, step = step)
+  d1 <- df$savgol1
+  d2 <- df$savgol2
+
+  # changes between grid-adjacent values
+  df$abs_change <- SM - lag_ts(SM, TS, 1, step)
+  df$rel_change <- abs(df$abs_change) / ifelse(SM > 0, SM, NA_real_)
+
+  # C01 / C03 / D01
+  df <- add_flag(df, SM < cfg$c01_max, "C01")
+  df <- add_flag(df, SM > cfg$c03_sat, "C03")
+  # D01 only where a valid soil temperature exists: missing values (NA) and
+  # logger error codes (e.g. -9999, outside the plausible range) are skipped
   if ("SoilTemp" %in% names(df)) {
-    df <- add_flag(df, df$SoilTemp < cfg$d01_temp_max, "D01")
+    ts_valid <- !is.na(df$SoilTemp) &
+                df$SoilTemp >= cfg$d01_temp_valid[1] &
+                df$SoilTemp <= cfg$d01_temp_valid[2]
+    df <- add_flag(df, ts_valid & df$SoilTemp < cfg$d01_temp_max, "D01")
   }
 
-  # ------------------------------------------------------------------
-  # D04: SM rise without precipitation
-  # ------------------------------------------------------------------
-  if (!is.null(rain) && "TIMESTAMP" %in% names(df)) {
+  # D04: SM rise without precipitation (daily DWD totals)
+  # no rain = (that day + previous day) below threshold; missing rain -> no flag
+  if (!is.null(rain)) {
+    day     <- as.Date(lubridate::with_tz(TS, "UTC") - cfg$rain_day_offset_h * 3600,
+                       tz = "UTC")
+    p_today <- rain$precip[match(day,     rain$date)]
+    p_yday  <- rain$precip[match(day - 1, rain$date)]
 
-    if (anyDuplicated(rain$TIMESTAMP)) {
-      warning("D04: duplicate timestamps in rain table -- aggregating with sum()")
-      rain <- stats::aggregate(precip ~ TIMESTAMP, data = rain, FUN = sum)
-    }
+    df$precip    <- p_today
+    df$precip2   <- p_today + p_yday
+    df$std_x2    <- from_grid(g_sd(SMg, w_d04_sd, "right") * 2, g)
+    df$rise24h   <- SM - lag_ts(SM, TS, w_d04_rise, step)
+    df$rise15min <- df$abs_change
 
-    df <- dplyr::left_join(df, rain, by = "TIMESTAMP")
-    if (!"precip" %in% names(df)) {
-      stop("D04: rain table has no 'precip' column -- check the join.")
-    }
-    df$precip[is.na(df$precip)] <- 0   # NOTE: "no data" == "no rain"
-
-    df <- df %>% mutate(
-      precip2   = roll_ts(precip, TIMESTAMP, cfg$d04_precip_win,
-                          sum, align = "right"),
-      std_x2    = roll_ts(SoilMoisture, TIMESTAMP, cfg$d04_sm_win,
-                          function(x) sd(x, na.rm = FALSE) * 2,
-                          align = "right"),
-      rise24h   = lag_ts(SoilMoisture, TIMESTAMP, cfg$d04_precip_win),
-      rise15min = lag_ts(SoilMoisture, TIMESTAMP, 1)
-    )
     df <- add_flag(df,
-      !is.na(df$rise15min) & !is.na(df$rise24h) & !is.na(df$std_x2) &
-      !is.na(df$precip2) &
       df$rise15min > cfg$d04_rise15 &
       df$rise24h   > df$std_x2 &
-      df$precip2 < cfg$d04_precip_max,
+      df$precip2   < cfg$d04_precip_max,
       "D04")
   }
 
-  # D06: spikes
-  df <- df %>% mutate(
-    # FIX: lag/lead now grid-aware -- ratios are only formed between
-    # values exactly 1 (eq4, eq9a, eq9b) or 2 (eq5) steps apart
-    eq4 = suppressWarnings(round(
-      SoilMoisture / lag_ts(SoilMoisture, TIMESTAMP, 1), 3)),
-    eq5 = lag_ts(
-      round(abs(savgol2 / lead_ts(savgol2, TIMESTAMP, 2)), 3),
-      TIMESTAMP, 1),
-    eq6_I   = suppressWarnings(abs(
-                roll_ts(SoilMoisture, TIMESTAMP, cfg$d06_var_win,
-                        rolling_var_excl,  align = "center") /
-                roll_ts(SoilMoisture, TIMESTAMP, cfg$d06_var_win,
-                        rolling_mean_excl, align = "center"))),
-    eq6_II  = roll_ts(SoilMoisture, TIMESTAMP, cfg$d06_peak_win,
-                      peak_D06, align = "center", fill = 0L, partial = TRUE),
-    eq6_spike2h = as.numeric(lag_ts(eq6_II, TIMESTAMP, 1) > 1),
-    eq6_spike = as.numeric(
-      !is.na(eq4) & is.finite(eq4) &
-      !is.na(eq5) & !is.na(eq6_I) & is.finite(eq6_I) &
-      !is.na(eq6_spike2h) &
-      ((eq4 > 1.04 | eq4 < 0.96) | eq6_spike2h > 0) &
-      eq5 > 0.5 & eq5 < 1.5 &
-      eq6_I < 1 & eq6_II > 0
-    )
-  )
-  # FIX: the "carry flag to next timestamp" lag is grid-aware too
+  # D06: spikes (Dorigo eq. 4-6)
+  df$eq4  <- round(SM / lag_ts(SM, TS, 1, step), 3)                                 # SM(t)/SM(t-1)
+  df$eq5  <- round(abs(lag_ts(d2, TS, 1, step) / lead_ts(d2, TS, 1, step)), 3)      # d2(t-1)/d2(t+1)
+  vm      <- g_var_mean_excl(SMg, w_d06_var)          # 25 h, centered, excl. t
+  df$eq6  <- abs(from_grid(vm$var / vm$mean, g))
+  df$peak <- from_grid(g_peak(SMg), g)
+  df$peak[is.na(df$peak)] <- 0
+  df$spike_2h <- lag_ts(df$peak, TS, 1, step) > 1   # previous step was a flat-top peak
+
+  spike <- is.finite(df$eq4) & is.finite(df$eq5) & is.finite(df$eq6) &
+    ((df$eq4 > cfg$d06_eq4_hi | df$eq4 < cfg$d06_eq4_lo) | df$spike_2h %in% TRUE) &
+    df$eq5 > cfg$d06_eq5_lo & df$eq5 < cfg$d06_eq5_hi &
+    df$eq6 < 1 & df$peak > 0
+  df$spike <- spike
   df <- add_flag(df,
-    df$eq6_spike > 0 |
-      (lag_ts(df$eq6_spike, df$TIMESTAMP, 1) > 0 & df$eq6_spike2h > 0),
+    spike | (lag_ts(spike, TS, 1, step) %in% TRUE & df$spike_2h %in% TRUE),
     "D06")
 
-  # D07 (drops) / D08 (jumps)
- df <- df %>% mutate(
-    # FIX: abs_change was c(NA, diff(SM)) -- row-based, so across a gap
-    # it measured the change over an arbitrary span. Now defined only
-    # between grid-adjacent timestamps.
-    abs_change = SoilMoisture - lag_ts(SoilMoisture, TIMESTAMP, 1),
-    rel_change = abs(abs_change) /
-                 dplyr::if_else(SoilMoisture > 0, SoilMoisture, NA_real_),
-    eq8  = abs(roll_ts(savgol1, TIMESTAMP, cfg$d07_mean_win,
-                       mean, na.rm = TRUE, align = "center") * 10),
-    eq9a = round(abs(savgol2 / lag_ts(savgol2, TIMESTAMP, 1)), 1),
-    eq9b = suppressWarnings(abs(savgol2 / lead_ts(savgol2, TIMESTAMP, 1)))
-  )
+  # D07: breaks (Dorigo eq. 7-9)
+  # eq8: 10 x mean of the 1st derivative over the window. flagit averages the
+  # SIGNED derivative; set cfg$d07_eq8_abs = TRUE to average |d1| instead.
+  d1_for_mean <- if (isTRUE(cfg$d07_eq8_abs)) abs(d1) else d1
+  df$eq8  <- abs(from_grid(g_mean(to_grid(d1_for_mean, g), w_d07_mean, "center"), g) * 10)
+  df$eq9a <- round(abs(d2 / lag_ts(d2, TS, 1, step)), 1)
+  df$eq9b <- abs(d2 / lead_ts(d2, TS, 1, step))
+
   df <- add_flag(df,
-    !is.na(df$rel_change) &
-    df$rel_change > 0.1 &
-    abs(df$abs_change) > 1 &
-    abs(df$savgol1) > abs(df$eq8) &
-    abs(df$savgol1 - df$eq8) > 1e-2 &
+    df$rel_change > cfg$d07_rel_change &
+    abs(df$abs_change) > cfg$d07_abs_change &
+    abs(d1) > df$eq8 & abs(abs(d1) - df$eq8) > 1e-2 &
     abs(df$eq9a - 1) <= 1e-2 &
-    !is.na(df$eq9b) & df$eq9b > 10,
+    df$eq9b > cfg$d07_eq9b_min,
     "D07")
 
-  # D09.1: invariant values for >= 12h
-df$abs_var_12h <- roll_ts(df$SoilMoisture, df$TIMESTAMP, cfg$d09_12h,
-                            var, align = "right")
-  df$abs_var_24h <- roll_ts(df$SoilMoisture, df$TIMESTAMP, cfg$d09_24h,
-                            var, align = "right")
-  df <- add_flag(df,
-    !is.na(df$abs_var_12h) &
-    df$abs_var_12h == 0 & df$rel_change == 0,
-    "D09.1")
+  # D09.1 / D09.2: plateaus of identical values
+  # (custom test, not the ISMN D09). A plateau = consecutive grid timestamps
+  # with exactly the same value; it ends at a value change, a missing value
+  # or a time gap. The ENTIRE plateau is flagged once it lasts long enough.
+  n_row     <- nrow(df)
+  sm_chr    <- as.character(SM)
+  gap_break <- c(TRUE, diff(as.numeric(TS)) != step)
+  val_break <- c(TRUE, sm_chr[-1] != sm_chr[-n_row])
+  val_break[is.na(val_break)] <- TRUE
+  run_id    <- cumsum(gap_break | val_break)
+  run_len   <- as.integer(ave(rep(1L, n_row), run_id, FUN = length))
+  run_len[is.na(SM)] <- 0L
+  df$plateau_h <- run_len * step / 3600
 
-  # ------------------------------------------------------------------
-  # D09.2: exact same value for 48h
-  # FIX: run-length now breaks at timestamp gaps -- a constant value
-  # interrupted by a missing hour no longer counts as one 48h run
-  # ------------------------------------------------------------------
-  if (nrow(df) >= cfg$d09_48h) {
-    step   <- ts_step(df$TIMESTAMP)
-    sm_chr <- ifelse(is.na(df$SoilMoisture), "__NA__", as.character(df$SoilMoisture))
+  df <- add_flag(df, run_len >= w_d09_1, "D09.1")
+  df <- add_flag(df, run_len >= w_d09_2, "D09.2")
 
-    if (is.na(step)) {
-      gap_break <- rep(FALSE, nrow(df))
-    } else {
-      gap_break <- c(TRUE, diff(as.numeric(df$TIMESTAMP)) != step)
-    }
-    val_break <- c(TRUE, sm_chr[-1] != sm_chr[-length(sm_chr)])
-
-    run_id <- cumsum(gap_break | val_break)
-    df$const48_run <- as.integer(ave(rep(1L, nrow(df)), run_id, FUN = sum))
-
-    df <- add_flag(df,
-      df$const48_run >= cfg$d09_48h & !is.na(df$rel_change) & df$rel_change == 0,
-      "D09.2")
-  } else {
-    df$const48_run <- NA_integer_
-  }
-
+  # G: everything not flagged
   df$qflag[is.na(df$qflag)] <- "G"
   df
 }
 
 # ---------------------------------------------------------------------
-# 7) RUN
+# 5) RUN
 # ---------------------------------------------------------------------
-list_flagged <- lapply(list_SM_5, qc_plot, rain = df_rain_47m_15min)
-
-# ---------------------------------------------------------------------
-# 8) SANITY CHECKS
-# ---------------------------------------------------------------------
-
+list_flagged <- purrr::compact(purrr::map(list_SM_5, qc_sensor, rain = rain_daily,
+                                          .progress = "QC"))
+stopifnot(length(list_flagged) > 0)
 stopifnot(all(vapply(list_flagged, function(df)
-  !any(grepl("(^|,)NA(,|$)", df$qflag), na.rm = TRUE), logical(1))))
+  all(c("TIMESTAMP", "SoilMoisture", "qflag") %in% names(df)) && !anyNA(df$qflag),
+  logical(1))))
 
-# every frame has the essential columns
-stopifnot(all(vapply(list_flagged, function(df)
-  all(c("TIMESTAMP", "SoilMoisture", "qflag") %in% names(df)), logical(1))))
-
-# ---------------------------------------------------------------------
-# 9) SUMMARY
-# ---------------------------------------------------------------------
-tags <- c("C01", "C03", "D01", "D04", "D06", "D07", "D09.1", "D09.2")
-flag_summary <- sapply(tags, count_flag, list_of_df = list_flagged)
+# summary
+TAGS <- c("C01", "C03", "D01", "D04", "D06", "D07", "D09.1", "D09.2")
+flag_summary <- sapply(TAGS, count_flag, list_of_df = list_flagged)
 print(flag_summary)
-
-# flag-combination distribution across all plot
-print(sort(table(unlist(lapply(list_flagged, function(df) df$qflag))),
-           decreasing = TRUE))
+print(sort(table(unlist(lapply(list_flagged, `[[`, "qflag"))), decreasing = TRUE))
 
 # ---------------------------------------------------------------------
-# 10) EXPORT
+# 6) EXPORT
 # ---------------------------------------------------------------------
-list_flagged <- lapply(list_flagged, function(df) {
-  df <- df %>%
-    mutate(
-      qflag_aqua = case_when(
-        grepl("(^|,)(C01|C03|D01|D09\\.2)(,|$)", qflag) ~ "11",
-        grepl("(^|,)(D04|D06|D07|D09\\.1)(,|$)", qflag) ~ "21",
-        TRUE ~ "31"
-      )
-    ) %>%
-    dplyr::select(dplyr::any_of(c("TIMESTAMP", "SoilMoisture", "ID",
-                                  "qflag", "qflag_aqua",
-                                  "SoilTemp", "Permittivity", "precip")))
-  df
-})
-
-                 if (exists("list_flagged_2")) {
-  all_ids <- union(names(list_flagged), names(list_flagged_2))
-  list_flagged_all <- lapply(all_ids, function(id) {
-    df1 <- list_flagged[[id]]; df2 <- list_flagged_2[[id]]
-    out <- dplyr::bind_rows(df1, df2)
-    if ("TIMESTAMP" %in% names(out)) out <- dplyr::arrange(out, TIMESTAMP)
-    out
-  })
-  names(list_flagged_all) <- all_ids
+for (id in names(list_flagged)) {
+  df <- list_flagged[[id]]
+  df$qflag_aqua <- dplyr::case_when(
+    grepl("(^|,)(C01|C03|D01|D09\\.2)(,|$)", df$qflag) ~ "11",
+    grepl("(^|,)(D04|D06|D07|D09\\.1)(,|$)", df$qflag) ~ "21",
+    TRUE ~ "31")
+  df <- as.data.frame(dplyr::select(df, dplyr::any_of(c(
+    "TIMESTAMP", "SoilMoisture", "ID", "qflag", "qflag_aqua",
+    "SoilTemp", "Permittivity", "precip"))))
+  df$TIMESTAMP <- format(df$TIMESTAMP, "%Y-%m-%d %H:%M:%S")   # CET, no DST
+  write.csv(df, file.path(OUT_DIR, paste0(id, ".csv")), row.names = FALSE)
 }
+message("Saved ", length(list_flagged), " sensor files to ", OUT_DIR)
 
-dir.create(OUT_DIR, showWarnings = FALSE)
-
-export_list <- if (exists("list_flagged_all")) list_flagged_all else list_flagged
-
-invisible(purrr::imap(export_list, function(df, id) {
-  if (is.null(df) || nrow(df) == 0) return(NULL)
-  df$TIMESTAMP <- format(df$TIMESTAMP, "%Y-%m-%d %H:%M:%S")
-  readr::write_csv(df, file.path(OUT_DIR, paste0(id, ".csv")))
-  }))
 
