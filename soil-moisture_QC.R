@@ -314,10 +314,12 @@ qc_sensor <- function(df, rain = NULL) {
   df <- add_flag(df, run_len >= w_d09_1, "D09.1")
   df <- add_flag(df, run_len >= w_d09_2, "D09.2")
 
-  # G: everything not flagged
-  df$qflag[is.na(df$qflag)] <- "G"
-  df
-}
+  # G: good, no flag
+  df$qflag_aqua <- dplyr::case_when(
+    is.na(df$qflag) ~ "11",                    # missing SM: poor
+    grepl("(^|,)(C01|C03|D01|D09\\.2)(,|$)", df$qflag) ~ "11",
+    grepl("(^|,)(D04|D06|D07|D09\\.1)(,|$)", df$qflag) ~ "21",
+    TRUE ~ "31")
 
 # ---------------------------------------------------------------------
 # 5) RUN
